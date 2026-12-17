@@ -39,7 +39,7 @@
       "type": "nginx",
       "target_filename": "nginx.conf",
       "label": "NGINX",
-      "install_path": "/opt/nginx"
+      "install_path": "/opt/nginx/conf"
     }
   }
 }
