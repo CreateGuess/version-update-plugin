@@ -49,6 +49,7 @@ class VersionUpdatePlugin final : public PluginBase {
    * @brief 从本机配置文件读取的软件包配置
    */
   struct PackageConfig {
+    std::string target_filename;        // Nginx 本地配置文件名
     std::filesystem::path install_path; // 本机版本安装根目录
     std::string type;                   // 云端软件包类型
     std::string name;                   // frontend/backend 组件名

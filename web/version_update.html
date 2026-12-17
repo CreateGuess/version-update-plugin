@@ -708,7 +708,13 @@ function renderRemoteVersions(packages) {
     button.textContent = installed ? "已下载" : "下载版本 →";
     button.disabled = installed || busyStates.has(lastState);
     button.addEventListener("click", () => startDownload(pkg.version, activate.checked));
-    actions.append(activateLabel, button);
+    if (pkg.version.endsWith(".conf")) {
+      activate.checked = false;
+      button.textContent = "下载并替换配置";
+      actions.append(button);
+    } else {
+      actions.append(activateLabel, button);
+    }
     card.append(actions);
     elements.remoteVersions.append(card);
   });

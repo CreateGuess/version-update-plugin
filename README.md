@@ -91,9 +91,18 @@ ARM 设备将上述目标路径改成 `/home/pi/Desktop/version-update-plugin.js
 }
 ```
 
-`type` 支持 `codeit-deploy`、`codeit-lib`、`backend`、`frontend`。其中
+`type` 支持 `codeit-deploy`、`codeit-lib`、`backend`、`frontend`、`nginx`。其中
 `backend`、`frontend` 必须配置 `name`；`codeit-deploy`、`codeit-lib` 不能配置
 `name`。`label` 只用于前端显示。前端通过 `GET /packages` 动态生成软件包选择器。
+
+Nginx 的软件包 ID 为 `nginx`，请求时使用 `"package": "nginx"`。
+服务端从 `/home/codeit/nginx_conf/` 读取配置，x86_64 对应 codeit.conf，
+aarch64 的 rk3588 对应 pi.conf，nvidia-orin 对应 test.conf。两个通道共用同一文件。
+先请求 /remote，再把返回的文件名作为 version 提交到 /download。
+SHA-256 校验通过后替换 `install_path/target_filename`（默认示例为
+`/opt/nginx/nginx.conf`），不解压、不切换版本、不自动重载。已有配置会先复制到
+同目录的 `nginx.conf.bak.YYYYMMDD_HHMMSS`，使用设备本地时间，同秒重名时追加 `.1`、`.2` 等序号。
+备份失败或目标是符号链接时停止替换，保留原配置。
 
 如需使用其他配置文件，可设置：
 

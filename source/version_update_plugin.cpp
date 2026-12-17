@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <regex>
@@ -26,6 +27,34 @@ using json = nlohmann::json;
 
 namespace {
 constexpr char kEndpoint[] = "version_update";
+
+// 复制成功前保留原文件，已有备份按序号避让。
+fs::path backup_nginx_config(const fs::path& target) {
+  const auto status = fs::symlink_status(target);
+  if (!fs::exists(status)) return {};
+  if (!fs::is_regular_file(status))
+    throw std::runtime_error("Nginx 配置不是普通文件，已停止替换: " + target.string());
+
+  const auto now = std::time(nullptr);
+  std::tm local{};
+#ifdef _WIN32
+  if (localtime_s(&local, &now) != 0)
+#else
+  if (!localtime_r(&now, &local))
+#endif
+    throw std::runtime_error("无法获取备份时间");
+  std::ostringstream suffix;
+  suffix << std::put_time(&local, ".bak.%Y%m%d_%H%M%S");
+  for (std::size_t index = 0;; ++index) {
+    fs::path backup = target;
+    backup += suffix.str();
+    if (index) backup += "." + std::to_string(index);
+    std::error_code ec;
+    if (fs::copy_file(target, backup, fs::copy_options::none, ec)) return backup;
+    if (ec != std::errc::file_exists)
+      throw fs::filesystem_error("Nginx 配置备份失败", target, backup, ec);
+  }
+}
 
 /**
  * @brief 根据机器架构选择默认用户的桌面配置文件
@@ -437,7 +466,11 @@ PluginHttpResponse VersionUpdatePlugin::handle_download(const json& request) {
   job.activate = request.value("activate", false);
 
   // 2. 校验版本号、服务器地址和发布通道
-  if (!valid_version(job.version))
+  if (job.type == "nginx") {
+    job.activate = false;
+    if (!is_safe_path_component(job.version) || fs::path(job.version).extension() != ".conf")
+      return json_error(400, "invalid_config", "请选择云端 .conf 文件");
+  } else if (!valid_version(job.version))
     return json_error(400, "invalid_version", "版本格式应为 v1.3.48 或 codeit-1.3.48.zip");
   if (!valid_server_url(job.server_url))
     return json_error(400, "invalid_server_url", "server_url 必须是合法的 http:// 或 https:// 地址");
@@ -506,6 +539,8 @@ PluginHttpResponse VersionUpdatePlugin::handle_switch(const json& request) {
   if (package_id.empty()) package_id = resolve_package_id(std::string{});
   const std::string version = local_version_name(request.value("version", ""));
   if (package_id.empty()) return json_error(400, "invalid_package", "软件包不存在");
+  if (package_configs_.at(package_id).type == "nginx")
+    return json_error(400, "invalid_package", "Nginx 配置不支持版本切换");
   if (!valid_version(version))
     return json_error(400, "invalid_version", "版本格式应为 v1.3.48 或 codeit-1.3.48.zip");
 
@@ -564,7 +599,9 @@ void VersionUpdatePlugin::worker_loop(PluginStopToken stop) {
 void VersionUpdatePlugin::execute_download(const DownloadJob& job, PluginStopToken stop) {
   // 1. 构建部署目录和临时下载文件路径
   const fs::path root = package_root(job.package_id);
-  const fs::path temporary_file = root / ".downloads" / (job.version + ".zip.part");
+  const bool nginx = job.type == "nginx";
+  const fs::path temporary_file = root / ".downloads" /
+      (job.version + (nginx ? ".part" : ".zip.part"));
   std::string error;
   try {
     // 2. 创建下载缓存目录
@@ -595,6 +632,18 @@ void VersionUpdatePlugin::execute_download(const DownloadJob& job, PluginStopTok
       if (canceled(stop)) throw std::runtime_error("__canceled__");
       fs::remove(temporary_file, ec);
       throw std::runtime_error(error);
+    }
+
+    if (nginx) {
+      if (canceled(stop)) throw std::runtime_error("__canceled__");
+      const auto target = root / package_configs_.at(job.package_id).target_filename;
+      const auto backup = backup_nginx_config(target);
+      if (canceled(stop)) throw std::runtime_error("__canceled__");
+      fs::rename(temporary_file, target);
+      std::string message = "配置已保存到 " + target.string();
+      if (!backup.empty()) message += "，原配置已备份到 " + backup.string();
+      set_state("completed", message);
+      return;
     }
 
     // 6. 解压并原子安装目标版本目录
@@ -764,7 +813,7 @@ bool VersionUpdatePlugin::download_package(const DownloadJob& job, const Package
     // 3. 读取已有断点；异常或超过清单大小时从零重新开始
     std::error_code ec;
     std::uint64_t offset = 0;
-    if (fs::exists(temporary_file, ec) && !ec) {
+    if (job.type != "nginx" && fs::exists(temporary_file, ec) && !ec) {
       offset = static_cast<std::uint64_t>(fs::file_size(temporary_file, ec));
       if (ec) {
         error = "无法读取断点文件大小: " + ec.message();
@@ -1164,7 +1213,7 @@ json VersionUpdatePlugin::local_versions_json(const std::string& type) const {
   json versions = json::array();
   const fs::path root = package_root(type);
   std::error_code ec;
-  if (fs::is_directory(root, ec) && !ec) {
+  if (package_configs_.at(type).type != "nginx" && fs::is_directory(root, ec) && !ec) {
     std::vector<std::string> names;
     for (fs::directory_iterator iterator(root, fs::directory_options::skip_permission_denied, ec), end;
          !ec && iterator != end; iterator.increment(ec)) {
@@ -1284,12 +1333,20 @@ bool VersionUpdatePlugin::load_config(std::string& error) {
       config.type = item.value("type", valid_type(package_id) ? package_id : "");
       config.name = item.value("name", "");
       config.label = item.value("label", package_id);
+      if (config.type == "nginx") {
+        config.target_filename = item.value("target_filename", "nginx.conf");
+        if (!is_safe_path_component(config.target_filename) ||
+            fs::path(config.target_filename).extension() != ".conf" || !config.name.empty()) {
+          error = package_id + " 需要合法的 .conf 文件名且不能配置 name";
+          return false;
+        }
+      }
       if (config.install_path.empty() || !config.install_path.is_absolute()) {
         error = package_id + ".install_path 必须是绝对路径";
         return false;
       }
       if (!valid_type(config.type)) {
-        error = package_id + ".type 必须是 codeit-deploy、codeit-lib、backend 或 frontend";
+        error = package_id + ".type 必须是 codeit-deploy、codeit-lib、nginx、backend 或 frontend";
         return false;
       }
       if ((config.type == "backend" || config.type == "frontend") && config.name.empty()) {
@@ -1423,6 +1480,9 @@ bool VersionUpdatePlugin::populate_job(const json& request, DownloadJob& job,
       job.arch = system_arch_;
       job.platform = system_platform_;
       job.os = system_os_;
+    } else if (job.type == "nginx") {
+      job.arch = system_arch_;
+      job.platform = system_platform_;
     } else if (job.type == "backend") {
       job.name = config.name;
       job.arch = system_arch_;
@@ -1518,7 +1578,7 @@ std::string VersionUpdatePlugin::default_server_url() const {
  * @return 支持该类型返回 true
  */
 bool VersionUpdatePlugin::valid_type(const std::string& type) {
-  return type == "codeit-deploy" || type == "codeit-lib" || type == "backend" ||
+  return type == "nginx" || type == "codeit-deploy" || type == "codeit-lib" || type == "backend" ||
          type == "frontend";
 }
 

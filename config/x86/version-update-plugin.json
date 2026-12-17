@@ -34,6 +34,12 @@
       "type": "codeit-lib",
       "label": "CODEIT-LIB",
       "install_path": "/usr/codeit"
+    },
+    "nginx": {
+      "type": "nginx",
+      "target_filename": "nginx.conf",
+      "label": "NGINX",
+      "install_path": "/opt/nginx"
     }
   }
 }
